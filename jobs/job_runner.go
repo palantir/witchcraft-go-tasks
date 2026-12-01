@@ -36,6 +36,7 @@ type defaultJobRunner struct {
 //
 // Features:
 //   - Runs each job asynchronously in a separate goroutine
+//   - Supports additional run requests configured with WithRunRequests
 //   - Recovers from panics during job execution and logs them
 //   - Adds tracing spans for each job execution
 //   - Logs job lifecycle events (start, errors) via svc1log
@@ -68,17 +69,32 @@ func (d defaultJobRunner) startJobAsync(ctx context.Context, job Job) {
 
 func (d defaultJobRunner) startJob(ctx context.Context, job Job) {
 	ctx = svc1log.WithLoggerParams(ctx, svc1log.SafeParam("jobName", job.Name()))
+	if ctx.Err() != nil {
+		return
+	}
+	requests := job.GetRunRequests(ctx)
 	if job.ShouldStartImmediately(ctx) {
 		d.runJobNoError(ctx, job)
 	}
-	svc1log.FromContext(ctx).Info("Starting ticker for job")
+	svc1log.FromContext(ctx).Info("Starting scheduler for job")
+	timer := time.NewTimer(job.GetInterval(ctx))
+	defer timer.Stop()
 	for {
 		select {
-		case <-time.After(job.GetInterval(ctx)):
-			d.runJobNoError(ctx, job)
 		case <-ctx.Done():
 			return
+		case _, ok := <-requests:
+			if !ok {
+				requests = nil
+				continue
+			}
+		case <-timer.C:
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		d.runJobNoError(ctx, job)
+		timer.Reset(job.GetInterval(ctx))
 	}
 }
 

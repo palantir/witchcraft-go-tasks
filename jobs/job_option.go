@@ -31,7 +31,8 @@ func (f jobOptionFunc) apply(job *defaultJob) {
 }
 
 // WithInterval sets the duration between job executions.
-// The interval is measured from the start of one execution to the start of the next.
+// The interval is measured from the end of one execution to the start of the next scheduled execution.
+// A run request can cause the next execution to start earlier.
 // Default is 1 minute if not specified.
 func WithInterval(interval time.Duration) JobOption {
 	return jobOptionFunc(func(job *defaultJob) {
@@ -50,9 +51,22 @@ func WithErrorLogger(errorLogger func(ctx context.Context, err error)) JobOption
 
 // WithStartImmediately controls whether the job executes immediately when started.
 // If true, the job runs once immediately before waiting for the first interval.
-// If false (default), the job waits for the first interval before its first execution.
+// If false (default), the job waits for the first interval or run request before its first execution.
 func WithStartImmediately(startImmediately bool) JobOption {
 	return jobOptionFunc(func(job *defaultJob) {
 		job.startImmediately = startImmediately
+	})
+}
+
+// WithRunRequests sets a channel that requests additional job executions.
+// Each value received makes the default runner execute the job through its usual error and health reporting.
+// Executions are serialized, and each execution restarts the periodic interval after it finishes.
+// A nil or closed channel leaves only periodic execution enabled. The caller owns the channel.
+// Use a channel buffered to one item and non-blocking sends to coalesce requests and retain
+// a request received during execution for another run afterward.
+// The job's Run method should read the current state when executed; requests carry no payload.
+func WithRunRequests(requests <-chan struct{}) JobOption {
+	return jobOptionFunc(func(job *defaultJob) {
+		job.runRequests = requests
 	})
 }

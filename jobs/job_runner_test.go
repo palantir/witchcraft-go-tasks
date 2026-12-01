@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/palantir/witchcraft-go-health/v2/conjure/witchcraft/api/health"
@@ -220,5 +221,101 @@ func TestDefaultJobRunner_StartJobs(t *testing.T) {
 		assert.Eventually(t, func() bool {
 			return count.Load() >= 2
 		}, 500*time.Millisecond, 10*time.Millisecond, "job should continue running after panic")
+	})
+}
+
+func TestDefaultJobRunner_RunRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 1)
+		expectedErr := errors.New("requested run failed")
+		var loggedErr error
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			return expectedErr
+		}), WithInterval(time.Hour), WithErrorLogger(func(ctx context.Context, err error) {
+			loggedErr = err
+		}), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Zero(t, runs)
+		requests <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, 1, runs)
+		assert.ErrorIs(t, loggedErr, expectedErr)
+		assert.Equal(t, health.HealthState_ERROR, healthCheckSource.HealthStatus(ctx).Checks[health.CheckType("test")].State.Value())
+		cancel()
+		synctest.Wait()
+		requests <- struct{}{}
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, 1, runs)
+	})
+}
+
+func TestDefaultJobRunner_RunRequestsDuringExecution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		}), WithInterval(time.Hour), WithStartImmediately(true), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, 1, runs)
+		for range 3 {
+			select {
+			case requests <- struct{}{}:
+			default:
+			}
+		}
+		synctest.Wait()
+		assert.Equal(t, 1, runs, "run requests must not overlap the active execution")
+		close(release)
+		synctest.Wait()
+		assert.Equal(t, 2, runs, "the buffered requests should result in one follow-up execution")
+	})
+}
+
+func TestDefaultJobRunner_RunRequestsResetInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 1)
+		release := make(chan struct{})
+		runTimes := make(chan time.Time, 1)
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runTimes <- time.Now()
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		}), WithInterval(10*time.Minute), WithRunRequests(requests))
+		start := time.Now()
+		runner.StartJobs(ctx, []Job{job})
+		time.AfterFunc(5*time.Minute, func() { requests <- struct{}{} })
+		time.AfterFunc(7*time.Minute, func() { close(release) })
+		assert.WithinDuration(t, start.Add(5*time.Minute), <-runTimes, 0)
+		synctest.Wait()
+		time.AfterFunc(5*time.Minute, func() { close(requests) })
+		assert.WithinDuration(t, start.Add(17*time.Minute), <-runTimes, 0, "the interval starts after execution finishes and is unchanged by closing the request channel")
+		assert.WithinDuration(t, start.Add(27*time.Minute), <-runTimes, 0, "periodic execution continues after requests close")
 	})
 }
