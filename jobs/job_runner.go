@@ -71,6 +71,7 @@ func (d defaultJobRunner) startJob(ctx context.Context, job Job) {
 	ctx = svc1log.WithLoggerParams(ctx, svc1log.SafeParam("jobName", job.Name()))
 	requests := job.GetRunRequests(ctx)
 	if job.ShouldStartImmediately(ctx) {
+		drainRunRequests(requests)
 		d.runJobNoError(ctx, job)
 	}
 	svc1log.FromContext(ctx).Info("Starting scheduler for job")
@@ -90,8 +91,22 @@ func (d defaultJobRunner) startJob(ctx context.Context, job Job) {
 		if ctx.Err() != nil {
 			return
 		}
+		drainRunRequests(requests)
 		d.runJobNoError(ctx, job)
 		timer.Reset(job.GetInterval(ctx))
+	}
+}
+
+func drainRunRequests(requests <-chan struct{}) {
+	for {
+		select {
+		case _, ok := <-requests:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
 	}
 }
 

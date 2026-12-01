@@ -275,17 +275,93 @@ func TestDefaultJobRunner_RunRequestsDuringExecution(t *testing.T) {
 		runner.StartJobs(ctx, []Job{job})
 		synctest.Wait()
 		assert.Equal(t, 1, runs)
+		sent := make(chan struct{}, 3)
 		for range 3 {
-			select {
-			case requests <- struct{}{}:
-			default:
-			}
+			go func() {
+				requests <- struct{}{}
+				sent <- struct{}{}
+			}()
 		}
 		synctest.Wait()
 		assert.Equal(t, 1, runs, "run requests must not overlap the active execution")
+		assert.Len(t, sent, 1, "the remaining senders must be blocked on the full channel")
 		close(release)
 		synctest.Wait()
-		assert.Equal(t, 2, runs, "the buffered requests should result in one follow-up execution")
+		assert.Len(t, sent, 3, "all blocked senders must be released")
+		assert.Equal(t, 2, runs, "pending requests should result in one follow-up execution")
+	})
+}
+
+func TestDefaultJobRunner_CoalescesUnbufferedRunRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{})
+		sent := make(chan struct{}, 3)
+		for range 3 {
+			go func() {
+				requests <- struct{}{}
+				sent <- struct{}{}
+			}()
+		}
+		synctest.Wait()
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			return nil
+		}), WithInterval(time.Hour), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Len(t, sent, 3, "all blocked senders must be released")
+		assert.Equal(t, 1, runs, "pending unbuffered requests should result in one execution")
+	})
+}
+
+func TestDefaultJobRunner_CoalescesRunRequestsWithImmediateRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 3)
+		for range 3 {
+			requests <- struct{}{}
+		}
+		close(requests)
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			return nil
+		}), WithInterval(time.Hour), WithStartImmediately(true), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, 1, runs, "the initial execution should satisfy all pending requests")
+	})
+}
+
+func TestDefaultJobRunner_CoalescesRunRequestsWithTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 3)
+		for range 3 {
+			requests <- struct{}{}
+		}
+		var runs, remainingRequests int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			remainingRequests = len(requests)
+			cancel()
+			return nil
+		}), WithInterval(0), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, 1, runs)
+		assert.Zero(t, remainingRequests, "pending requests must be drained when the timer and channel are both ready")
 	})
 }
 

@@ -61,11 +61,13 @@ func WithStartImmediately(startImmediately bool) JobOption {
 }
 
 // WithRunRequests sets a channel that requests additional job executions.
-// Each value received makes the default runner execute the job through its usual error and health reporting.
+// The default runner drains pending requests before each execution, including scheduled and startup runs,
+// coalescing them into that execution and releasing senders blocked on unbuffered or full channels.
+// Requests arriving during execution remain pending for a subsequent execution.
+// Requested executions use the runner's usual error and health reporting.
 // Executions are serialized, and each execution restarts the periodic interval after it finishes.
 // A nil or closed channel leaves only periodic execution enabled. The caller owns the channel.
-// Use a channel buffered to one item and non-blocking sends to coalesce requests and retain
-// a request received during execution for another run afterward.
+// Use a channel buffered to one item and non-blocking sends to signal without waiting for the runner.
 // The job's Run method should read the current state when executed; requests carry no payload.
 func WithRunRequests(requests <-chan struct{}) JobOption {
 	return jobOptionFunc(func(job *defaultJob) {
