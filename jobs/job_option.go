@@ -67,6 +67,8 @@ func WithStartImmediately(startImmediately bool) JobOption {
 // Requested executions use the runner's usual error and health reporting.
 // Executions are serialized, and each execution restarts the periodic interval after it finishes.
 // A nil or closed channel leaves only periodic execution enabled. The caller owns the channel.
+// Dedicate the channel and returned option to one Job; do not share them between jobs or store
+// them for reuse by other jobs. Sharing a channel makes jobs compete for and drain each other's requests.
 // Use a channel buffered to one item and non-blocking sends to signal without waiting for the runner.
 // The job's Run method should read the current state when executed; requests carry no payload.
 func WithRunRequests(requests <-chan struct{}) JobOption {
@@ -80,6 +82,8 @@ func WithRunRequests(requests <-chan struct{}) JobOption {
 // The job's Run method should call source.Validation() to read the current value and error.
 // The subscription starts when this option is created and is removed when ctx is canceled;
 // ctx should have the same lifetime as the job.
+// Call this function separately for each Job. Do not share or store the returned option for reuse,
+// because it captures a channel and subscription dedicated to a single job.
 func WithRunRequestsFromValidated[T any](ctx context.Context, source refreshable.Validated[T]) JobOption {
 	updates := make(chan struct{}, 1)
 	unsubscribe := source.SubscribeValidated(func(_ refreshable.Validated[T]) {

@@ -32,6 +32,7 @@ type Job interface {
 	// GetRunRequests returns the channel for requesting additional executions.
 	// The runner calls this method once when starting the job. A nil or closed channel
 	// disables requested runs while periodic execution continues.
+	// The channel must be dedicated to this job and must not be shared with other jobs.
 	GetRunRequests(ctx context.Context) <-chan struct{}
 	// LogError is called if the job returns an error during execution.
 	LogError(ctx context.Context, err error)
