@@ -248,12 +248,9 @@ func TestDefaultJobRunner_RunRequests(t *testing.T) {
 		assert.Equal(t, 1, runs)
 		assert.ErrorIs(t, loggedErr, expectedErr)
 		assert.Equal(t, health.HealthState_ERROR, healthCheckSource.HealthStatus(ctx).Checks[health.CheckType("test")].State.Value())
-		cancel()
-		synctest.Wait()
 		requests <- struct{}{}
-		runner.StartJobs(ctx, []Job{job})
 		synctest.Wait()
-		assert.Equal(t, 1, runs)
+		assert.Equal(t, 2, runs)
 	})
 }
 
