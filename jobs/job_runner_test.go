@@ -20,8 +20,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/palantir/pkg/refreshable/v2"
 	"github.com/palantir/witchcraft-go-health/v2/conjure/witchcraft/api/health"
 	"github.com/palantir/witchcraft-go-health/v2/sources/window"
 	"github.com/palantir/witchcraft-go-tasks/internal/testcontext"
@@ -220,5 +222,211 @@ func TestDefaultJobRunner_StartJobs(t *testing.T) {
 		assert.Eventually(t, func() bool {
 			return count.Load() >= 2
 		}, 500*time.Millisecond, 10*time.Millisecond, "job should continue running after panic")
+	})
+}
+
+func TestDefaultJobRunner_RunRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 1)
+		expectedErr := errors.New("requested run failed")
+		var loggedErr error
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			return expectedErr
+		}), WithInterval(time.Hour), WithErrorLogger(func(ctx context.Context, err error) {
+			loggedErr = err
+		}), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Zero(t, runs)
+		requests <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, 1, runs)
+		assert.ErrorIs(t, loggedErr, expectedErr)
+		assert.Equal(t, health.HealthState_ERROR, healthCheckSource.HealthStatus(ctx).Checks[health.CheckType("test")].State.Value())
+		requests <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, 2, runs)
+	})
+}
+
+func TestDefaultJobRunner_RunRequestsDuringExecution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		}), WithInterval(time.Hour), WithStartImmediately(true), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, 1, runs)
+		sent := make(chan struct{}, 3)
+		for range 3 {
+			go func() {
+				requests <- struct{}{}
+				sent <- struct{}{}
+			}()
+		}
+		synctest.Wait()
+		assert.Equal(t, 1, runs, "run requests must not overlap the active execution")
+		assert.Len(t, sent, 1, "the remaining senders must be blocked on the full channel")
+		close(release)
+		synctest.Wait()
+		assert.Len(t, sent, 3, "all blocked senders must be released")
+		assert.Equal(t, 2, runs, "pending requests should result in one follow-up execution")
+	})
+}
+
+func TestDefaultJobRunner_CoalescesUnbufferedRunRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{})
+		sent := make(chan struct{}, 3)
+		for range 3 {
+			go func() {
+				requests <- struct{}{}
+				sent <- struct{}{}
+			}()
+		}
+		synctest.Wait()
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			return nil
+		}), WithInterval(time.Hour), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Len(t, sent, 3, "all blocked senders must be released")
+		assert.Equal(t, 1, runs, "pending unbuffered requests should result in one execution")
+	})
+}
+
+func TestDefaultJobRunner_CoalescesRunRequestsWithImmediateRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 3)
+		for range 3 {
+			requests <- struct{}{}
+		}
+		close(requests)
+		var runs int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			return nil
+		}), WithInterval(time.Hour), WithStartImmediately(true), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, 1, runs, "the initial execution should satisfy all pending requests")
+	})
+}
+
+func TestDefaultJobRunner_CoalescesRunRequestsWithTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 3)
+		for range 3 {
+			requests <- struct{}{}
+		}
+		var runs, remainingRequests int
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runs++
+			remainingRequests = len(requests)
+			cancel()
+			return nil
+		}), WithInterval(0), WithRunRequests(requests))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, 1, runs)
+		assert.Zero(t, remainingRequests, "pending requests must be drained when the timer and channel are both ready")
+	})
+}
+
+func TestDefaultJobRunner_RunRequestsResetInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		requests := make(chan struct{}, 1)
+		release := make(chan struct{})
+		runTimes := make(chan time.Time, 1)
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			runTimes <- time.Now()
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		}), WithInterval(10*time.Minute), WithRunRequests(requests))
+		start := time.Now()
+		runner.StartJobs(ctx, []Job{job})
+		time.AfterFunc(5*time.Minute, func() { requests <- struct{}{} })
+		time.AfterFunc(7*time.Minute, func() { close(release) })
+		assert.WithinDuration(t, start.Add(5*time.Minute), <-runTimes, 0)
+		synctest.Wait()
+		time.AfterFunc(5*time.Minute, func() { close(requests) })
+		assert.WithinDuration(t, start.Add(17*time.Minute), <-runTimes, 0, "the interval starts after execution finishes and is unchanged by closing the request channel")
+		assert.WithinDuration(t, start.Add(27*time.Minute), <-runTimes, 0, "periodic execution continues after requests close")
+	})
+}
+
+func TestDefaultJobRunner_RunRequestsFromValidated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		source := refreshable.New("initial")
+		validated, unsubscribe, err := refreshable.Validate(ctx, source, func(ctx context.Context, value string) error {
+			return nil
+		})
+		require.NoError(t, err)
+		defer unsubscribe()
+		var values []string
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			value, err := validated.Validation()
+			if err != nil {
+				return err
+			}
+			values = append(values, value)
+			return nil
+		}), WithInterval(time.Hour), WithRunRequestsFromValidated(ctx, validated))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, []string{"initial"}, values)
+		source.Update("first update")
+		synctest.Wait()
+		assert.Equal(t, []string{"initial", "first update"}, values)
+		source.Update("second update")
+		synctest.Wait()
+		assert.Equal(t, []string{"initial", "first update", "second update"}, values)
+		cancel()
+		synctest.Wait()
+		source.Update("after cancellation")
+		assert.Empty(t, job.GetRunRequests(ctx), "canceling the context must remove the subscription")
 	})
 }

@@ -28,6 +28,7 @@ type defaultJob struct {
 	interval         time.Duration
 	logError         func(ctx context.Context, err error)
 	startImmediately bool
+	runRequests      <-chan struct{}
 }
 
 // NewDefaultJob returns a default Job implementation with the provided name and runnable.
@@ -36,6 +37,8 @@ type defaultJob struct {
 //   - WithInterval: sets the duration between job executions (default: 1 minute)
 //   - WithStartImmediately: if true, the job runs immediately when started (default: false)
 //   - WithErrorLogger: sets a custom error handler (default: logs error with stacktrace via svc1log)
+//   - WithRunRequests: sets a channel that requests additional runs (default: nil)
+//   - WithRunRequestsFromValidated: requests runs when a validated refreshable notifies subscribers
 //
 // Example:
 //
@@ -65,6 +68,10 @@ func (d *defaultJob) ShouldStartImmediately(ctx context.Context) bool {
 
 func (d *defaultJob) GetInterval(ctx context.Context) time.Duration {
 	return d.interval
+}
+
+func (d *defaultJob) GetRunRequests(ctx context.Context) <-chan struct{} {
+	return d.runRequests
 }
 
 func (d *defaultJob) Name() string {
