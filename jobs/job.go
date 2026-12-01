@@ -38,6 +38,7 @@ type defaultJob struct {
 //   - WithStartImmediately: if true, the job runs immediately when started (default: false)
 //   - WithErrorLogger: sets a custom error handler (default: logs error with stacktrace via svc1log)
 //   - WithRunRequests: sets a channel that requests additional runs (default: nil)
+//   - WithRunRequestsFromValidated: requests runs when a validated refreshable notifies subscribers
 //
 // Example:
 //

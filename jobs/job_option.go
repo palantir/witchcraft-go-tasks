@@ -17,6 +17,8 @@ package jobs
 import (
 	"context"
 	"time"
+
+	"github.com/palantir/pkg/refreshable/v2"
 )
 
 // JobOption is an option that can be used to configure Jobs created using the NewDefaultJob function.
@@ -69,4 +71,21 @@ func WithRunRequests(requests <-chan struct{}) JobOption {
 	return jobOptionFunc(func(job *defaultJob) {
 		job.runRequests = requests
 	})
+}
+
+// WithRunRequestsFromValidated requests job executions when source notifies subscribers,
+// including its initial notification and validation failures. Pending requests are coalesced.
+// The job's Run method should call source.Validation() to read the current value and error.
+// The subscription starts when this option is created and is removed when ctx is canceled;
+// ctx should have the same lifetime as the job.
+func WithRunRequestsFromValidated[T any](ctx context.Context, source refreshable.Validated[T]) JobOption {
+	updates := make(chan struct{}, 1)
+	unsubscribe := source.SubscribeValidated(func(_ refreshable.Validated[T]) {
+		select {
+		case updates <- struct{}{}:
+		default:
+		}
+	})
+	context.AfterFunc(ctx, unsubscribe)
+	return WithRunRequests(updates)
 }

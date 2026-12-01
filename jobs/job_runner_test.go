@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/palantir/pkg/refreshable/v2"
 	"github.com/palantir/witchcraft-go-health/v2/conjure/witchcraft/api/health"
 	"github.com/palantir/witchcraft-go-health/v2/sources/window"
 	"github.com/palantir/witchcraft-go-tasks/internal/testcontext"
@@ -314,5 +315,42 @@ func TestDefaultJobRunner_RunRequestsResetInterval(t *testing.T) {
 		time.AfterFunc(5*time.Minute, func() { close(requests) })
 		assert.WithinDuration(t, start.Add(17*time.Minute), <-runTimes, 0, "the interval starts after execution finishes and is unchanged by closing the request channel")
 		assert.WithinDuration(t, start.Add(27*time.Minute), <-runTimes, 0, "periodic execution continues after requests close")
+	})
+}
+
+func TestDefaultJobRunner_RunRequestsFromValidated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
+		runner := NewDefaultJobRunner(healthCheckSource)
+		source := refreshable.New("initial")
+		validated, unsubscribe, err := refreshable.Validate(ctx, source, func(ctx context.Context, value string) error {
+			return nil
+		})
+		require.NoError(t, err)
+		defer unsubscribe()
+		var values []string
+		job := NewDefaultJob("test-job", runnable.New("test-runnable", func(ctx context.Context) error {
+			value, err := validated.Validation()
+			if err != nil {
+				return err
+			}
+			values = append(values, value)
+			return nil
+		}), WithInterval(time.Hour), WithRunRequestsFromValidated(ctx, validated))
+		runner.StartJobs(ctx, []Job{job})
+		synctest.Wait()
+		assert.Equal(t, []string{"initial"}, values)
+		source.Update("first update")
+		synctest.Wait()
+		assert.Equal(t, []string{"initial", "first update"}, values)
+		source.Update("second update")
+		synctest.Wait()
+		assert.Equal(t, []string{"initial", "first update", "second update"}, values)
+		cancel()
+		synctest.Wait()
+		source.Update("after cancellation")
+		assert.Empty(t, job.GetRunRequests(ctx), "canceling the context must remove the subscription")
 	})
 }
