@@ -69,9 +69,6 @@ func (d defaultJobRunner) startJobAsync(ctx context.Context, job Job) {
 
 func (d defaultJobRunner) startJob(ctx context.Context, job Job) {
 	ctx = svc1log.WithLoggerParams(ctx, svc1log.SafeParam("jobName", job.Name()))
-	if ctx.Err() != nil {
-		return
-	}
 	requests := job.GetRunRequests(ctx)
 	if job.ShouldStartImmediately(ctx) {
 		d.runJobNoError(ctx, job)
