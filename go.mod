@@ -2,7 +2,7 @@ module github.com/palantir/witchcraft-go-tasks
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/palantir/pkg/metrics v1.11.0
