@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/palantir/pkg/metrics v1.11.0
 	github.com/palantir/pkg/refreshable/v2 v2.9.0
-	github.com/palantir/witchcraft-go-error v1.52.0
+	github.com/palantir/witchcraft-go-error v1.53.0
 	github.com/palantir/witchcraft-go-health/v2 v2.18.0
 	github.com/palantir/witchcraft-go-logging v1.77.0
 	github.com/palantir/witchcraft-go-tracing v1.52.0
