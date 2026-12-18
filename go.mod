@@ -10,6 +10,7 @@ require (
 	github.com/palantir/witchcraft-go-error v1.53.0
 	github.com/palantir/witchcraft-go-health/v2 v2.18.0
 	github.com/palantir/witchcraft-go-logging v1.77.0
+	github.com/palantir/witchcraft-go-params v1.52.0
 	github.com/palantir/witchcraft-go-tracing v1.52.0
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/sync v0.25.0
@@ -25,7 +26,6 @@ require (
 	github.com/palantir/pkg/safeyaml v1.2.0 // indirect
 	github.com/palantir/pkg/transform v1.2.0 // indirect
 	github.com/palantir/pkg/uuid v1.4.0 // indirect
-	github.com/palantir/witchcraft-go-params v1.52.0 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect

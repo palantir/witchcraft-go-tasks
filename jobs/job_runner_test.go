@@ -17,6 +17,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/palantir/pkg/refreshable/v2"
+	werror "github.com/palantir/witchcraft-go-error"
 	"github.com/palantir/witchcraft-go-health/v2/conjure/witchcraft/api/health"
 	"github.com/palantir/witchcraft-go-health/v2/sources/window"
 	"github.com/palantir/witchcraft-go-tasks/internal/testcontext"
@@ -36,6 +38,87 @@ func TestNewDefaultJobRunner(t *testing.T) {
 	healthCheckSource := window.MustNewKeyedErrorHealthCheckSource(health.CheckType("test"), window.UnhealthyIfAtLeastOneError)
 	runner := NewDefaultJobRunner(healthCheckSource)
 	assert.NotNil(t, runner)
+}
+
+func TestScheduledRunnable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		source := window.MustNewKeyedErrorHealthCheckSource("JOBS", window.HealthyIfNoRecentErrors)
+		requests := make(chan struct{}, 1)
+		periodic := make(chan time.Time)
+		var runs int
+		var logged []error
+		job := NewDefaultJob("refresh", runnable.New("refresh", func(ctx context.Context) error {
+			runs++
+			switch runs {
+			case 1:
+				panic("failed refresh")
+			case 3:
+				periodic <- time.Now()
+				<-ctx.Done()
+				return fmt.Errorf("stopped: %w", ctx.Err())
+			}
+			return nil
+		}), WithStartImmediately(true), WithRunRequests(requests), WithInterval(time.Minute),
+			WithErrorLogger(func(_ context.Context, err error) { logged = append(logged, err) }))
+
+		schedule := NewScheduledRunnable(job, source)
+		assert.Equal(t, "refresh", schedule.Name())
+		done := make(chan error, 1)
+		go func() { done <- schedule.Run(ctx) }()
+		synctest.Wait()
+		require.Len(t, logged, 1)
+		assert.ErrorContains(t, logged[0], "panic recovered")
+		safe, _ := werror.ParamsFromError(logged[0])
+		assert.Equal(t, "refresh", safe["jobName"])
+		assert.Equal(t, health.HealthState_ERROR, source.HealthStatus(ctx).Checks["JOBS"].State.Value())
+
+		requests <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, health.HealthState_HEALTHY, source.HealthStatus(ctx).Checks["JOBS"].State.Value())
+		assert.Equal(t, time.Now().Add(time.Minute), <-periodic)
+		cancel()
+		assert.NoError(t, <-done)
+		assert.Equal(t, 3, runs)
+		assert.Len(t, logged, 1)
+		assert.Equal(t, health.HealthState_HEALTHY, source.HealthStatus(ctx).Checks["JOBS"].State.Value())
+	})
+}
+
+func TestScheduledRunnableWaitsForShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(testcontext.GetTestContext(t))
+		defer cancel()
+		source := window.MustNewKeyedErrorHealthCheckSource("JOBS", window.UnhealthyIfAtLeastOneError)
+		requests := make(chan struct{}, 1)
+		release := make(chan struct{})
+		failure := errors.New("flush failed")
+		var runs int
+		var logged error
+		job := NewDefaultJob("flush", runnable.New("flush", func(ctx context.Context) error {
+			runs++
+			<-ctx.Done()
+			<-release
+			return errors.Join(ctx.Err(), failure)
+		}), WithStartImmediately(true), WithRunRequests(requests), WithInterval(0),
+			WithErrorLogger(func(_ context.Context, err error) { logged = err }))
+
+		schedule := NewScheduledRunnable(job, source)
+		done := make(chan error, 1)
+		go func() { done <- schedule.Run(ctx) }()
+		synctest.Wait()
+		requests <- struct{}{}
+		cancel()
+		synctest.Wait()
+		assert.Empty(t, done)
+		close(release)
+		assert.NoError(t, <-done)
+		assert.ErrorIs(t, logged, failure)
+		assert.Equal(t, health.HealthState_ERROR, source.HealthStatus(ctx).Checks["JOBS"].State.Value())
+		assert.NoError(t, schedule.Run(ctx), "an already cancelled schedule should return immediately")
+		assert.Equal(t, 1, runs)
+	})
 }
 
 func TestDefaultJobRunner_StartJobs(t *testing.T) {
