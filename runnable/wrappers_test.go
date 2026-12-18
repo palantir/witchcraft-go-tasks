@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	werror "github.com/palantir/witchcraft-go-error"
@@ -157,20 +158,18 @@ func TestWithTimeout(t *testing.T) {
 		assert.Equal(t, expectedErr, err)
 	})
 
-	t.Run("cancelled context gets passed correctly", func(t *testing.T) {
-		ctx := testcontext.GetTestContext(t)
-		timeout := 100 * time.Millisecond
+	t.Run("passes the deadline to the runnable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			observed := make(chan error, 1)
+			runFn := func(ctx context.Context) error {
+				<-ctx.Done()
+				observed <- ctx.Err()
+				return nil
+			}
 
-		var err error
-		runFn := func(ctx context.Context) error {
-			<-ctx.Done()
-			err = ctx.Err()
-			return nil
-		}
-
-		_ = New("", runFn, WithTimeout(timeout)).Run(ctx)
-		time.Sleep(10 * time.Millisecond)
-		assert.Equal(t, context.DeadlineExceeded, err)
+			_ = New("", runFn, WithTimeout(time.Second)).Run(t.Context())
+			assert.ErrorIs(t, <-observed, context.DeadlineExceeded)
+		})
 	})
 }
 

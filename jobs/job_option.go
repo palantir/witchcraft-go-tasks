@@ -42,9 +42,11 @@ func WithInterval(interval time.Duration) JobOption {
 	})
 }
 
-// WithErrorLogger sets a custom error handler that is called when the job returns an error.
-// The provided function receives the context and the error returned by the job.
-// Default behavior logs the error with a stacktrace via svc1log.
+// WithErrorLogger sets a handler for returned errors and recovered panics.
+// Passing nil restores the default logger.
+// When the job context is canceled, the default logger uses debug level for
+// errors matching context.Canceled. Joined errors and other failures stay at
+// error level. Log level does not affect job health.
 func WithErrorLogger(errorLogger func(ctx context.Context, err error)) JobOption {
 	return jobOptionFunc(func(job *defaultJob) {
 		job.logError = errorLogger

@@ -21,6 +21,7 @@ import (
 	"github.com/palantir/witchcraft-go-health/v2/sources/window"
 	"github.com/palantir/witchcraft-go-logging/wlog/svclog/svc1log"
 	"github.com/palantir/witchcraft-go-logging/wlog/wapp"
+	wparams "github.com/palantir/witchcraft-go-params"
 	"github.com/palantir/witchcraft-go-tasks/function"
 )
 
@@ -60,8 +61,8 @@ func WithFatalLogging() Wrapper {
 func WithServiceLogging() Wrapper {
 	return func(runnable function.NamedRunnable) function.NamedRunnable {
 		return New(runnable.Name(), func(ctx context.Context) error {
-			ctx = svc1log.WithLoggerParams(ctx, svc1log.SafeParam("runnableName", runnable.Name()))
-			svc1log.FromContext(ctx).Info("Starting runnable")
+			ctx = wparams.ContextWithSafeParam(ctx, "runnableName", runnable.Name())
+			svc1log.FromContext(ctx).Info("Runnable starting")
 			if err := runnable.Run(ctx); err != nil {
 				svc1log.FromContext(ctx).Error("Runnable errored", svc1log.Stacktrace(err))
 				return err
@@ -111,8 +112,9 @@ func WithTelemetry(telemetry window.KeyedErrorHealthCheckSource) Wrapper {
 	}
 }
 
-// WithTimeout returns a runnable wrapper that runs the runnable with the given timeout.
-// If the runnable exceeds the timeout Context.DeadlineExceeded error will be returned.
+// WithTimeout runs the wrapped runnable in a separate goroutine. On timeout or
+// parent cancellation it can return ctx.Err() before that goroutine finishes.
+// Avoid this wrapper when [NewSupervised] must wait for the underlying work.
 func WithTimeout(timeout time.Duration) Wrapper {
 	return func(runnable function.NamedRunnable) function.NamedRunnable {
 		return New(runnable.Name(), func(ctx context.Context) error {

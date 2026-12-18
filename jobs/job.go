@@ -16,6 +16,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/palantir/witchcraft-go-logging/wlog/svclog/svc1log"
@@ -36,7 +37,7 @@ type defaultJob struct {
 // The job can be configured using the following options:
 //   - WithInterval: sets the duration between job executions (default: 1 minute)
 //   - WithStartImmediately: if true, the job runs immediately when started (default: false)
-//   - WithErrorLogger: sets a custom error handler (default: logs error with stacktrace via svc1log)
+//   - WithErrorLogger: sets a custom error handler
 //   - WithRunRequests: sets a channel that requests additional runs (default: nil)
 //   - WithRunRequestsFromValidated: requests runs when a validated refreshable notifies subscribers
 //
@@ -51,10 +52,6 @@ func NewDefaultJob(name string, runnable function.Runnable, options ...JobOption
 		name:     name,
 		runnable: runnable,
 		interval: time.Minute,
-		logError: func(ctx context.Context, err error) {
-			svc1log.FromContext(ctx).Error("Encountered unexpected error during job execution", svc1log.Stacktrace(err))
-		},
-		startImmediately: false,
 	}
 	for _, option := range options {
 		option.apply(defaultJob)
@@ -83,5 +80,15 @@ func (d *defaultJob) Run(ctx context.Context) error {
 }
 
 func (d *defaultJob) LogError(ctx context.Context, err error) {
-	d.logError(ctx, err)
+	if d.logError != nil {
+		d.logError(ctx, err)
+		return
+	}
+	// A joined error can match cancellation and still contain a separate failure.
+	var joined interface{ Unwrap() []error }
+	if ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) && !errors.As(err, &joined) {
+		svc1log.FromContext(ctx).Debug("Job execution canceled")
+		return
+	}
+	svc1log.FromContext(ctx).Error("Encountered unexpected error during job execution", svc1log.Stacktrace(err))
 }
