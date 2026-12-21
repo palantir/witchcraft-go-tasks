@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package jobs schedules serial, periodic executions of background work.
+// Use JobRunner to start jobs asynchronously or NewScheduledRunnable to wait
+// for a schedule and its last execution to stop.
 package jobs
 
 import (
@@ -21,6 +24,9 @@ import (
 	"github.com/palantir/witchcraft-go-health/v2/sources/window"
 	"github.com/palantir/witchcraft-go-logging/wlog/svclog/svc1log"
 	"github.com/palantir/witchcraft-go-logging/wlog/wapp"
+	wparams "github.com/palantir/witchcraft-go-params"
+	"github.com/palantir/witchcraft-go-tasks/function"
+	"github.com/palantir/witchcraft-go-tasks/runnable"
 	"github.com/palantir/witchcraft-go-tracing/wtracing"
 )
 
@@ -37,10 +43,10 @@ type defaultJobRunner struct {
 // Features:
 //   - Runs each job asynchronously in a separate goroutine
 //   - Supports additional run requests configured with WithRunRequests
-//   - Recovers from panics during job execution and logs them
+//   - Recovers from panics in Job.Run and logs them
 //   - Adds tracing spans for each job execution
 //   - Logs job lifecycle events (start, errors) via svc1log
-//   - Stops all jobs gracefully when the context is cancelled
+//   - Stops all jobs gracefully when the context is canceled
 //
 // Example:
 //
@@ -59,23 +65,40 @@ func NewDefaultJobRunner(keyedErrorHealthCheckSource window.KeyedErrorHealthChec
 // StartJobs starts all of the provided jobs. Creates a new goroutine for each job.
 func (d defaultJobRunner) StartJobs(ctx context.Context, jobs []Job) {
 	for _, job := range jobs {
-		d.startJobAsync(ctx, job)
+		go d.startJob(ctx, job)
 	}
 }
 
-func (d defaultJobRunner) startJobAsync(ctx context.Context, job Job) {
-	go d.startJob(ctx, job)
+// NewScheduledRunnable returns a runnable named after job. Run executes the job
+// serially on its schedule and on request. Errors and recovered panics from
+// Job.Run update health and reach custom error handlers without stopping the schedule.
+// Panics in scheduling callbacks and Job.LogError propagate to the caller.
+// Jobs sharing a health source must have distinct names because each result
+// is keyed by job name. Run only one schedule for a given job at a time.
+//
+// On cancellation, the schedule waits for any in-flight execution and returns
+// nil. It still reports any error from that execution, including a wrapped
+// cancellation error. Job.Run should return nil on clean shutdown.
+func NewScheduledRunnable(job Job, health window.KeyedErrorHealthCheckSource) function.NamedRunnable {
+	runner := defaultJobRunner{keyedErrorHealthCheckSource: health}
+	return runnable.New(job.Name(), func(ctx context.Context) error {
+		runner.startJob(ctx, job)
+		return nil
+	})
 }
 
 func (d defaultJobRunner) startJob(ctx context.Context, job Job) {
-	ctx = svc1log.WithLoggerParams(ctx, svc1log.SafeParam("jobName", job.Name()))
+	if ctx.Err() != nil {
+		return
+	}
+	ctx = wparams.ContextWithSafeParam(ctx, "jobName", job.Name())
 	requests := job.GetRunRequests(ctx)
-	if job.ShouldStartImmediately(ctx) {
-		drainRunRequests(requests)
-		d.runJobNoError(ctx, job)
+	var delay time.Duration
+	if !job.ShouldStartImmediately(ctx) {
+		delay = job.GetInterval(ctx)
 	}
 	svc1log.FromContext(ctx).Info("Starting scheduler for job")
-	timer := time.NewTimer(job.GetInterval(ctx))
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	for {
 		select {
@@ -88,17 +111,20 @@ func (d defaultJobRunner) startJob(ctx context.Context, job Job) {
 			}
 		case <-timer.C:
 		}
+		drainRunRequests(ctx, requests)
 		if ctx.Err() != nil {
 			return
 		}
-		drainRunRequests(requests)
 		d.runJobNoError(ctx, job)
+		if ctx.Err() != nil {
+			return
+		}
 		timer.Reset(job.GetInterval(ctx))
 	}
 }
 
-func drainRunRequests(requests <-chan struct{}) {
-	for {
+func drainRunRequests(ctx context.Context, requests <-chan struct{}) {
+	for ctx.Err() == nil {
 		select {
 		case _, ok := <-requests:
 			if !ok {
@@ -114,6 +140,10 @@ func (d defaultJobRunner) runJobNoError(ctx context.Context, job Job) {
 	fnSpan, ctx := wtracing.StartSpanFromTracerInContext(ctx, "defaultJobRunner.runJobNoError")
 	defer fnSpan.Finish()
 	svc1log.FromContext(ctx).Debug("Starting single iteration of the job")
+	if ctx.Err() != nil {
+		fnSpan.Tag("skipped", "canceled")
+		return
+	}
 	err := wapp.RunWithRecoveryLoggingWithError(ctx, job.Run)
 	d.keyedErrorHealthCheckSource.Submit(ctx, job.Name(), err)
 	if err != nil {

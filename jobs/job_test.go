@@ -15,11 +15,15 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/palantir/witchcraft-go-logging/wlog"
+	"github.com/palantir/witchcraft-go-logging/wlog/svclog/svc1log"
 	"github.com/palantir/witchcraft-go-tasks/internal/testcontext"
 	"github.com/palantir/witchcraft-go-tasks/runnable"
 	"github.com/stretchr/testify/assert"
@@ -87,6 +91,43 @@ func TestNewDefaultJob(t *testing.T) {
 		job.LogError(ctx, testErr)
 		assert.Equal(t, testErr, loggedErr)
 	})
+}
+
+type canceledOperation struct{}
+
+func (canceledOperation) Error() string        { return "operation stopped" }
+func (canceledOperation) Is(target error) bool { return target == context.Canceled }
+
+func TestDefaultJobCancellationLogging(t *testing.T) {
+	var logs bytes.Buffer
+	ctx := svc1log.WithLogger(t.Context(), svc1log.New(&logs, wlog.DebugLevel))
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	expired, cancelTimeout := context.WithTimeout(ctx, 0)
+	defer cancelTimeout()
+	job := NewDefaultJob("refresh", runnable.New("refresh", func(context.Context) error { return nil }))
+	wrapped := fmt.Errorf("refresh: %w", context.Canceled)
+	matched := fmt.Errorf("refresh: %w", canceledOperation{})
+	for _, tt := range []struct {
+		ctx   context.Context
+		err   error
+		level string
+	}{
+		{stopped, context.Canceled, "DEBUG"},
+		{stopped, wrapped, "DEBUG"},
+		{stopped, matched, "DEBUG"},
+		{ctx, matched, "ERROR"},
+		{ctx, wrapped, "ERROR"},
+		{stopped, context.DeadlineExceeded, "ERROR"},
+		{expired, context.DeadlineExceeded, "ERROR"},
+		{stopped, errors.Join(wrapped, errors.New("flush failed")), "ERROR"},
+		{stopped, fmt.Errorf("shutdown: %w", errors.Join(matched, errors.New("flush failed"))), "ERROR"},
+	} {
+		logs.Reset()
+		job.LogError(tt.ctx, tt.err)
+		assert.Equal(t, 1, bytes.Count(logs.Bytes(), []byte("\n")), tt.err)
+		assert.Contains(t, logs.String(), `"level":"`+tt.level+`"`, tt.err)
+	}
 }
 
 func TestDefaultJob_Run(t *testing.T) {
